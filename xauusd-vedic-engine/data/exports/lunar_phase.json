@@ -1,0 +1,8 @@
+{
+  "timestamp_utc": "2026-11-29T00:00:00+00:00",
+  "elongation_degrees": 240.8562144079114,
+  "phase_angle_degrees": 240.8562144079114,
+  "illumination_fraction": 0.7435014887400725,
+  "phase_bucket": "waning_gibbous",
+  "illumination_method": "geometric_elongation_approximation"
+}

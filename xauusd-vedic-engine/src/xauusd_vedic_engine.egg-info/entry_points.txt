@@ -1,0 +1,2 @@
+[console_scripts]
+vedic-engine = vedic_engine.cli:main

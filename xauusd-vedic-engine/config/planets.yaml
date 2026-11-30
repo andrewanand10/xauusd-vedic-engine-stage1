@@ -1,0 +1,3 @@
+# Swiss Ephemeris body identifiers are mapped in planets.py.
+classical_planets: [SUN, MOON, MERCURY, VENUS, MARS, JUPITER, SATURN]
+nodes: [RAHU_MEAN, KETU_MEAN, RAHU_TRUE, KETU_TRUE]

@@ -1,0 +1,26 @@
+project: xauusd-vedic-engine
+calculation:
+  zodiac: sidereal
+  ayanamsa: lahiri
+  coordinate_system: geocentric_ecliptic
+  node_primary: mean
+  node_comparison: true
+  ketu_rule: rahu_plus_180
+  ephemeris: swiss_ephemeris
+  require_swiss_files: true
+  ephemeris_path: data/ephe
+  calculation_step_minutes: 5
+  display_timezone: Asia/Kolkata
+  storage_timezone: UTC
+aspects:
+  angles: [0, 60, 90, 120, 180]
+  default_orb_degrees: 3.0
+  applying_lookahead_minutes: 5
+planets:
+  - SUN
+  - MOON
+  - MERCURY
+  - VENUS
+  - MARS
+  - JUPITER
+  - SATURN
