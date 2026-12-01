@@ -251,6 +251,17 @@ STATION_PLANETS = (
     "RAHU_TRUE",
 )
 
+# Recursion stops when the remaining interval is shorter than this.
+# Intervals this small cannot hide two distinct planetary stations.
+_MIN_RECURSIVE_INTERVAL = timedelta(minutes=15)
+
+# For RAHU_TRUE, sidereal speed oscillates around ~0.05 deg/day and can briefly
+# graze zero for <1 hour inside a 6-hour step.  Intervals with step > 6h are
+# first subdivided, and near-zero intervals (<= 0.01 deg/day at either end) are
+# recursively probed down to _MIN_RECURSIVE_INTERVAL.
+_RAHU_MAX_TOP_INTERVAL = timedelta(hours=6)
+_RAHU_NEAR_ZERO_SPEED = 0.01
+
 
 def _speed_at(
     engine: SwissEphemeris,
@@ -402,6 +413,114 @@ def _validate_station(
     )
 
 
+def _emit_bracketed_station(
+    engine: SwissEphemeris,
+    planet: str,
+    left: datetime,
+    right: datetime,
+    speed_left: float,
+    verification_probe: timedelta,
+    events_out: list[dict],
+) -> None:
+    """Bisect, validate, and append one bracketed station crossing."""
+    direction = "STATION_DIRECT" if speed_left < 0 else "STATION_RETROGRADE"
+    station_time = _bisect_speed_zero(engine, planet, left, right)
+
+    # Keep the probe strictly inside the bracket and <= 30 min so adjacent
+    # close stations are not straddled, while still rejecting sub-minute glitches.
+    probe = min(
+        verification_probe,
+        (right - left) / 4,
+        timedelta(minutes=30),
+    )
+
+    valid, before_speed, after_speed, station_speed = _validate_station(
+        engine, planet, station_time, direction, probe,
+    )
+    if not valid:
+        return
+
+    station_position = positions_at(
+        engine, station_time, include_true_node=True,
+    )[planet]
+
+    events_out.append({
+        "event_type": "RETROGRADE_STATION",
+        "event_key": f"{planet}:{direction}",
+        "timestamp_utc": station_time.isoformat(),
+        "planet_a": planet,
+        "planet_b": None,
+        "target_degrees": None,
+        "observed_degrees": station_position.longitude_sidereal,
+        "node_model": station_position.node_model,
+        "details": (
+            f"{direction}; "
+            f"speed_before={before_speed:.12f}; "
+            f"speed_after={after_speed:.12f}; "
+            f"station_speed={station_speed:.12f}; "
+            f"longitude_validation=passed; "
+            f"probe_seconds={probe.total_seconds():.1f}"
+        ),
+    })
+
+
+def _scan_interval_for_stations(
+    engine: SwissEphemeris,
+    planet: str,
+    left: datetime,
+    right: datetime,
+    speed_left: float,
+    speed_right: float,
+    verification_probe: timedelta,
+    events_out: list[dict],
+) -> None:
+    """
+    Recursively scan [left, right] for speed-zero crossings.
+
+    If the endpoints bracket a sign change, bisect and validate directly
+    (regardless of interval width, so fine step sizes such as 5 minutes work).
+
+    When both endpoints share the same sign, the midpoint is probed:
+    - If the midpoint has the opposite sign, both halves are scanned.
+    - For RAHU_TRUE, intervals wider than _RAHU_MAX_TOP_INTERVAL (6h) or
+      near zero speed (<= _RAHU_NEAR_ZERO_SPEED) are recursively subdivided
+      down to _MIN_RECURSIVE_INTERVAL (15 min) so brief <1h grazing
+      excursions are still detected.
+    """
+    if speed_left * speed_right < 0:
+        _emit_bracketed_station(
+            engine, planet, left, right, speed_left,
+            verification_probe, events_out,
+        )
+        return
+
+    span = right - left
+    if span < _MIN_RECURSIVE_INTERVAL:
+        return
+
+    mid = left + span / 2
+    speed_mid = _speed_at(engine, planet, mid)
+
+    opposite_midpoint = speed_mid * speed_left < 0
+    rahu_needs_subdivision = (
+        planet == "RAHU_TRUE"
+        and (
+            span > _RAHU_MAX_TOP_INTERVAL
+            or min(abs(speed_left), abs(speed_mid), abs(speed_right)) <= _RAHU_NEAR_ZERO_SPEED
+        )
+    )
+
+    if opposite_midpoint or rahu_needs_subdivision:
+        _scan_interval_for_stations(
+            engine, planet, left, mid,
+            speed_left, speed_mid, verification_probe, events_out,
+        )
+        _scan_interval_for_stations(
+            engine, planet, mid, right,
+            speed_mid, speed_right, verification_probe, events_out,
+        )
+
+
 def scan_retrograde_stations(
     engine: SwissEphemeris,
     start: datetime,
@@ -467,75 +586,18 @@ def scan_retrograde_stations(
         )
 
         for name in planet_names:
-            speed_before = float(
-                previous[name].speed_longitude_deg_day
-            )
-            speed_after = float(
-                current[name].speed_longitude_deg_day
-            )
+            speed_left = float(previous[name].speed_longitude_deg_day)
+            speed_right = float(current[name].speed_longitude_deg_day)
 
-            # Only accept a genuine sign-changing bracket.
-            if speed_before < 0 and speed_after > 0:
-                direction = "STATION_DIRECT"
-
-            elif speed_before > 0 and speed_after < 0:
-                direction = "STATION_RETROGRADE"
-
-            else:
-                continue
-
-            station_time = _bisect_speed_zero(
-                engine,
-                name,
-                t,
-                next_t,
-            )
-
-            # Use a probe on both sides of the candidate station.
             probe = verification_probe or min(
                 step / 10,
                 timedelta(minutes=30),
             )
 
-            valid, before_speed, after_speed, station_speed = (
-                _validate_station(
-                    engine,
-                    name,
-                    station_time,
-                    direction,
-                    probe,
-                )
+            _scan_interval_for_stations(
+                engine, name, t, next_t,
+                speed_left, speed_right, probe, events,
             )
-
-            if not valid:
-                continue
-
-            station_position = positions_at(
-                engine,
-                station_time,
-                include_true_node=True,
-            )[name]
-
-            events.append({
-                "event_type": "RETROGRADE_STATION",
-                "event_key": f"{name}:{direction}",
-                "timestamp_utc": station_time.isoformat(),
-                "planet_a": name,
-                "planet_b": None,
-                "target_degrees": None,
-                "observed_degrees": (
-                    station_position.longitude_sidereal
-                ),
-                "node_model": station_position.node_model,
-                "details": (
-                    f"{direction}; "
-                    f"speed_before={before_speed:.12f}; "
-                    f"speed_after={after_speed:.12f}; "
-                    f"station_speed={station_speed:.12f}; "
-                    f"longitude_validation=passed; "
-                    f"probe_seconds={probe.total_seconds():.1f}"
-                ),
-            })
 
         t = next_t
         previous = current
