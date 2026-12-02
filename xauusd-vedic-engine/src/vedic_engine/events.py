@@ -4,7 +4,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from typing import Callable
 
-from .ephemeris import SwissEphemeris
+from .ephemeris import SIGNS, SwissEphemeris
 from .planets import positions_at
 from .aspects import angular_separation, eligible_aspect_pairs
 
@@ -69,12 +69,85 @@ def _bisect_crossing(
 # SIGN INGRESSES
 # ---------------------------------------------------------
 
+_INGRESS_SAMPLE_CAP = timedelta(minutes=15)
+
+
+def _emit_sign_ingress(
+    engine: SwissEphemeris,
+    name: str,
+    left: datetime,
+    right: datetime,
+    lon_left: float,
+    lon_right: float,
+    events_out: list[dict],
+) -> None:
+    """Detect, bisect, and emit a single sign-boundary ingress in [left, right]."""
+    sign_left = int((lon_left % 360.0) // 30.0)
+    sign_right = int((lon_right % 360.0) // 30.0)
+    if sign_left == sign_right:
+        return
+
+    delta = ((lon_right - lon_left + 180.0) % 360.0) - 180.0
+    if abs(delta) < 1e-12:
+        return
+
+    if delta > 0:
+        direction = "FORWARD"
+        boundary = ((sign_left + 1) * 30.0) % 360.0
+    else:
+        direction = "RETROGRADE"
+        boundary = (sign_left * 30.0) % 360.0
+
+    def boundary_error(x: datetime) -> float:
+        longitude = positions_at(
+            engine,
+            x,
+            include_true_node=True,
+        )[name].longitude_sidereal
+        return ((longitude - boundary + 180.0) % 360.0) - 180.0
+
+    when = _bisect_crossing(boundary_error, left, right)
+    pos_when = positions_at(engine, when, include_true_node=True)[name]
+
+    previous_sign = SIGNS[sign_left]
+    new_sign = SIGNS[sign_right]
+
+    events_out.append({
+        "event_type": "SIGN_INGRESS",
+        "event_key": f"{name}:{new_sign}:{direction}",
+        "timestamp_utc": when.isoformat(),
+        "planet_a": name,
+        "planet_b": None,
+        "target_degrees": boundary,
+        "observed_degrees": float(pos_when.longitude_sidereal),
+        "node_model": pos_when.node_model,
+        "previous_sign": previous_sign,
+        "new_sign": new_sign,
+        "direction": direction,
+        "details": (
+            f"{direction}; {previous_sign} -> {new_sign}; "
+            f"boundary={boundary:.0f}; "
+            f"observed={pos_when.longitude_sidereal:.9f}"
+        ),
+    })
+
+
 def scan_ingresses(
     engine: SwissEphemeris,
     start: datetime,
     end: datetime,
     step: timedelta = timedelta(hours=1),
+    planet_names: tuple[str, ...] | None = None,
 ) -> list[dict]:
+    """
+    Detect sidereal zodiac-sign ingresses across [start, end].
+
+    Internal sampling is capped at 15 minutes (_INGRESS_SAMPLE_CAP) and padded
+    by one sample interval before start and after end so crossings exactly on
+    interval boundaries are bracketed without duplicates. Exact-boundary
+    samples (longitude % 30 == 0) are skipped while retaining the preceding
+    non-boundary point so tangent touches are ignored and crossings emit once.
+    """
 
     if start.tzinfo is None or end.tzinfo is None or end <= start:
         raise ValueError(
@@ -84,86 +157,57 @@ def scan_ingresses(
     if step.total_seconds() <= 0:
         raise ValueError("Step must be positive.")
 
-    events = []
-    t = start.astimezone(timezone.utc)
+    if planet_names is not None and len(planet_names) == 0:
+        return []
+
+    start = start.astimezone(timezone.utc)
     end = end.astimezone(timezone.utc)
 
-    prev = positions_at(engine, t, include_true_node=True)
+    sample_interval = min(step, _INGRESS_SAMPLE_CAP)
 
-    while t < end:
-        next_t = min(t + step, end)
+    t = start - sample_interval
+    scan_end = end + sample_interval
 
-        current = positions_at(
-            engine,
-            next_t,
-            include_true_node=True,
-        )
+    initial = positions_at(engine, t, include_true_node=True)
 
-        for name, p0 in prev.items():
-            p1 = current[name]
+    target_names = tuple(initial.keys()) if planet_names is None else planet_names
+    for name in target_names:
+        if name not in initial:
+            raise ValueError(f"Planet not available: {name}")
 
-            delta = (
-                (p1.longitude_sidereal - p0.longitude_sidereal + 180.0)
-                % 360.0
-            ) - 180.0
+    last_nonboundary: dict[str, tuple[datetime, float] | None] = {}
+    for name in target_names:
+        lon0 = float(initial[name].longitude_sidereal) % 360.0
+        last_nonboundary[name] = None if (lon0 % 30.0) == 0.0 else (t, lon0)
 
-            if abs(delta) < 1e-12:
+    events: list[dict] = []
+
+    while t < scan_end:
+        next_t = min(t + sample_interval, scan_end)
+        current = positions_at(engine, next_t, include_true_node=True)
+
+        for name in target_names:
+            lon_cur = float(current[name].longitude_sidereal) % 360.0
+            if (lon_cur % 30.0) == 0.0:
                 continue
 
-            boundary_index = int(p0.longitude_sidereal // 30.0)
-
-            if delta > 0:
-                boundary = (boundary_index + 1) * 30.0
-
-                crossed = (
-                    p0.longitude_sidereal < boundary
-                    <= p0.longitude_sidereal + delta
-                )
-            else:
-                boundary = boundary_index * 30.0
-
-                crossed = (
-                    p0.longitude_sidereal > boundary
-                    >= p0.longitude_sidereal + delta
+            prev_sample = last_nonboundary[name]
+            if prev_sample is not None:
+                prev_t, prev_lon = prev_sample
+                _emit_sign_ingress(
+                    engine, name, prev_t, next_t, prev_lon, lon_cur, events,
                 )
 
-            if not crossed:
-                continue
-
-            def boundary_error(x: datetime) -> float:
-                longitude = positions_at(
-                    engine,
-                    x,
-                    include_true_node=True,
-                )[name].longitude_sidereal
-
-                return (
-                    (longitude - boundary + 180.0) % 360.0
-                ) - 180.0
-
-            when = _bisect_crossing(
-                boundary_error,
-                t,
-                next_t,
-            )
-
-            events.append({
-                "event_type": "SIGN_INGRESS",
-                "event_key": f"{name}:{boundary % 360.0:.0f}",
-                "timestamp_utc": when.isoformat(),
-                "planet_a": name,
-                "planet_b": None,
-                "target_degrees": boundary % 360.0,
-                "observed_degrees": boundary % 360.0,
-                "node_model": p0.node_model,
-                "details": (
-                    f"Ingress at sidereal longitude "
-                    f"{boundary % 360.0:.0f} degrees"
-                ),
-            })
+            last_nonboundary[name] = (next_t, lon_cur)
 
         t = next_t
-        prev = current
+
+    events = [
+        ev
+        for ev in events
+        if start <= datetime.fromisoformat(ev["timestamp_utc"]) <= end
+    ]
+    events.sort(key=lambda item: (item["timestamp_utc"], item["planet_a"]))
 
     return events
 

@@ -1,0 +1,26 @@
+﻿# Python virtual environments
+.venv/
+venv/
+env/
+
+# Python cache files
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+
+# IDE and editor files
+.vscode/
+.idea/
+
+# Generated research CSV files
+data/exports/*.csv
+
+# Generated export folders
+data/exports/backups/
+data/exports/*snapshot*/
+data/exports/batch_planetary_7day/
+data/exports/planetary_7day_test/
+
+# Temporary phase backups
+*.phase1_backup
