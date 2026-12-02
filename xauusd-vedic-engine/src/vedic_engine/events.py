@@ -259,8 +259,7 @@ _MIN_RECURSIVE_INTERVAL = timedelta(minutes=15)
 # graze zero for <1 hour inside a 6-hour step.  Intervals with step > 6h are
 # first subdivided, and near-zero intervals (<= 0.01 deg/day at either end) are
 # recursively probed down to _MIN_RECURSIVE_INTERVAL.
-_RAHU_MAX_TOP_INTERVAL = timedelta(hours=6)
-_RAHU_NEAR_ZERO_SPEED = 0.01
+
 
 
 def _speed_at(
@@ -445,7 +444,11 @@ def _emit_bracketed_station(
     )[planet]
 
     events_out.append({
-        "event_type": "RETROGRADE_STATION",
+        "event_type": (
+    "DIRECT_STATION"
+    if direction == "STATION_DIRECT"
+    else "RETROGRADE_STATION"
+),
         "event_key": f"{planet}:{direction}",
         "timestamp_utc": station_time.isoformat(),
         "planet_a": planet,
@@ -464,61 +467,6 @@ def _emit_bracketed_station(
     })
 
 
-def _scan_interval_for_stations(
-    engine: SwissEphemeris,
-    planet: str,
-    left: datetime,
-    right: datetime,
-    speed_left: float,
-    speed_right: float,
-    verification_probe: timedelta,
-    events_out: list[dict],
-) -> None:
-    """
-    Recursively scan [left, right] for speed-zero crossings.
-
-    If the endpoints bracket a sign change, bisect and validate directly
-    (regardless of interval width, so fine step sizes such as 5 minutes work).
-
-    When both endpoints share the same sign, the midpoint is probed:
-    - If the midpoint has the opposite sign, both halves are scanned.
-    - For RAHU_TRUE, intervals wider than _RAHU_MAX_TOP_INTERVAL (6h) or
-      near zero speed (<= _RAHU_NEAR_ZERO_SPEED) are recursively subdivided
-      down to _MIN_RECURSIVE_INTERVAL (15 min) so brief <1h grazing
-      excursions are still detected.
-    """
-    if speed_left * speed_right < 0:
-        _emit_bracketed_station(
-            engine, planet, left, right, speed_left,
-            verification_probe, events_out,
-        )
-        return
-
-    span = right - left
-    if span < _MIN_RECURSIVE_INTERVAL:
-        return
-
-    mid = left + span / 2
-    speed_mid = _speed_at(engine, planet, mid)
-
-    opposite_midpoint = speed_mid * speed_left < 0
-    rahu_needs_subdivision = (
-        planet == "RAHU_TRUE"
-        and (
-            span > _RAHU_MAX_TOP_INTERVAL
-            or min(abs(speed_left), abs(speed_mid), abs(speed_right)) <= _RAHU_NEAR_ZERO_SPEED
-        )
-    )
-
-    if opposite_midpoint or rahu_needs_subdivision:
-        _scan_interval_for_stations(
-            engine, planet, left, mid,
-            speed_left, speed_mid, verification_probe, events_out,
-        )
-        _scan_interval_for_stations(
-            engine, planet, mid, right,
-            speed_mid, speed_right, verification_probe, events_out,
-        )
 
 
 def scan_retrograde_stations(
@@ -530,7 +478,7 @@ def scan_retrograde_stations(
     verification_probe: timedelta | None = None,
 ) -> list[dict]:
     """
-    Detect direct/retrograde direction changes.
+    Detect direct/retrograde direction changes using internal sampling.
 
     Positive-to-negative speed:
         STATION_RETROGRADE
@@ -538,8 +486,12 @@ def scan_retrograde_stations(
     Negative-to-positive speed:
         STATION_DIRECT
 
-    Candidate timestamps are refined by bisection and
-    independently checked using longitude movement.
+    Sampling interval is capped at _MIN_RECURSIVE_INTERVAL.
+    Exact-zero samples are handled by comparing the nearest
+    nonzero speeds on either side.
+
+    Candidate timestamps are refined by bisection and validated
+    independently using longitude movement.
 
     Mean Rahu is intentionally excluded.
     True Ketu is omitted because it duplicates True Rahu's
@@ -554,7 +506,10 @@ def scan_retrograde_stations(
     if step.total_seconds() <= 0:
         raise ValueError("Step must be positive.")
 
-    if verification_probe is not None and verification_probe.total_seconds() <= 0:
+    if (
+        verification_probe is not None
+        and verification_probe.total_seconds() <= 0
+    ):
         raise ValueError("Verification probe must be positive.")
 
     if not planet_names:
@@ -563,9 +518,20 @@ def scan_retrograde_stations(
     start = start.astimezone(timezone.utc)
     end = end.astimezone(timezone.utc)
 
+    sample_interval = min(step, _MIN_RECURSIVE_INTERVAL)
+
+    probe = verification_probe or min(
+        step / 10,
+        timedelta(minutes=30),
+    )
+
     events = []
 
-    t = start
+    # Extend the scan by one sample on each side so that a station
+    # exactly at the requested start or end can be bracketed.
+    t = start - sample_interval
+    scan_end = end + sample_interval
+
     previous = positions_at(
         engine,
         t,
@@ -576,8 +542,17 @@ def scan_retrograde_stations(
         if name not in previous:
             raise ValueError(f"Planet not available: {name}")
 
-    while t < end:
-        next_t = min(t + step, end)
+    # Store the most recent nonzero speed for each planet.
+    last_nonzero = {
+        name: (
+            t,
+            float(previous[name].speed_longitude_deg_day),
+        )
+        for name in planet_names
+    }
+
+    while t < scan_end:
+        next_t = min(t + sample_interval, scan_end)
 
         current = positions_at(
             engine,
@@ -586,21 +561,41 @@ def scan_retrograde_stations(
         )
 
         for name in planet_names:
-            speed_left = float(previous[name].speed_longitude_deg_day)
-            speed_right = float(current[name].speed_longitude_deg_day)
-
-            probe = verification_probe or min(
-                step / 10,
-                timedelta(minutes=30),
+            current_speed = float(
+                current[name].speed_longitude_deg_day
             )
 
-            _scan_interval_for_stations(
-                engine, name, t, next_t,
-                speed_left, speed_right, probe, events,
-            )
+            # Retain the previous nonzero sample when speed is exactly
+            # zero. The next nonzero sample will establish direction.
+            if current_speed == 0.0:
+                continue
+
+            previous_t, previous_speed = last_nonzero[name]
+
+            # A sign change between nonzero samples brackets a station.
+            if previous_speed * current_speed < 0:
+                _emit_bracketed_station(
+                    engine,
+                    name,
+                    previous_t,
+                    next_t,
+                    previous_speed,
+                    probe,
+                    events,
+                )
+
+            last_nonzero[name] = (next_t, current_speed)
 
         t = next_t
-        previous = current
+
+    # Keep only events inside the requested time range.
+    events = [
+        event
+        for event in events
+        if start <= datetime.fromisoformat(
+            event["timestamp_utc"]
+        ) <= end
+    ]
 
     events.sort(key=lambda item: item["timestamp_utc"])
 
